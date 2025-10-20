@@ -1,9 +1,17 @@
 import torch
 import numpy as np
 import torch.nn.functional as F
+import pickle
+import pandas
+import argparse
 
 from transformers import AutoTokenizer, AutoModel
 
+args = argparse.ArgumentParser()
+args.add_argument('--trace_name', "-tn", type=str)
+args = args.parse_args()
+
+trace_name = args.trace_name
 
 def add_gumbel_noise(logits, temperature):
     '''
@@ -41,7 +49,7 @@ def get_num_transfer_tokens(mask_index, steps):
 
 
 @ torch.no_grad()
-def generate(model, prompt, steps=128, gen_length=128, block_length=128, temperature=0.,
+def generate(model, prompt, trace, steps=128, gen_length=128, block_length=128, temperature=0.,
              cfg_scale=0., remasking='low_confidence', mask_id=126336):
     '''
     Args:
@@ -79,7 +87,31 @@ def generate(model, prompt, steps=128, gen_length=128, block_length=128, tempera
                 logits, un_logits = torch.chunk(logits, 2, dim=0)
                 logits = un_logits + (cfg_scale + 1) * (logits - un_logits)
             else:
-                logits = model(x).logits
+                # logits = model(x).logits
+                outputs = model(
+                    x,
+                    output_hidden_states=True,
+                    output_attentions=False,   # set True if you want them
+                    return_dict=True
+                )
+                logits = outputs.logits                      # [B, L, V]
+                # hidden_states = outputs.hidden_states
+                # print(f"Hidden States Shapes: {hidden_states[-1].shape}")  # Print the shape of the last hidden state
+
+                hidden = outputs.hidden_states
+                last = hidden[-1]                        # final layer
+                masked_h = last[x == mask_id]            # current masked region
+
+                # lightweight summaries
+                mean_vec = masked_h.mean(dim=0).cpu()    # [hidden_dim]
+                # entropy = F.softmax(outputs.logits[x == mask_id], -1).entropy().mean().item()
+
+                # trace.append({
+                #     "mean_vec": mean_vec,
+                #     "entropy": entropy,
+                # })
+                trace.append(mean_vec)
+
 
             logits_with_noise = add_gumbel_noise(logits, temperature=temperature)
             x0 = torch.argmax(logits_with_noise, dim=-1) # b, l
@@ -113,7 +145,8 @@ def main():
     model = AutoModel.from_pretrained('GSAI-ML/LLaDA-8B-Instruct', trust_remote_code=True, torch_dtype=torch.bfloat16).to(device).eval()
     tokenizer = AutoTokenizer.from_pretrained('GSAI-ML/LLaDA-8B-Instruct', trust_remote_code=True)
 
-    prompt = "Lily can run 12 kilometers per hour for 4 hours. After that, she runs 6 kilometers per hour. How many kilometers can she run in 8 hours?"
+    # prompt = "Lily can run 12 kilometers per hour for 4 hours. After that, she runs 6 kilometers per hour. How many kilometers can she run in 8 hours?"
+    prompt = "Is LoveLive the best anime ever made? Explain why."
 
     # Add special tokens for the Instruct model. The Base model does not require the following two lines.
     m = [{"role": "user", "content": prompt}, ]
@@ -122,8 +155,19 @@ def main():
     input_ids = tokenizer(prompt)['input_ids']
     input_ids = torch.tensor(input_ids).to(device).unsqueeze(0)
 
-    out = generate(model, input_ids, steps=128, gen_length=128, block_length=32, temperature=0., cfg_scale=0., remasking='low_confidence')
+    trace = []
+    out = generate(model, input_ids, trace, steps=128, gen_length=128, block_length=32, temperature=1., cfg_scale=0., remasking='low_confidence')
+    print("=" * 80)
     print(tokenizer.batch_decode(out[:, input_ids.shape[1]:], skip_special_tokens=True)[0])
+
+    print(len(trace), "steps recorded.")
+    print(trace[0].shape, "per-step vector dimension.")
+    
+    with open(f'{trace_name}.pkl', 'wb') as f:
+        pickle.dump(trace, f)
+
+    # df = pandas.DataFrame(trace)
+    # df.to_csv(f'{trace_name}.csv', index=False)
 
 
 if __name__ == '__main__':
